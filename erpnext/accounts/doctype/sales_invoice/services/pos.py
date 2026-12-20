@@ -5,8 +5,9 @@
 
 import frappe
 from frappe import _
-from frappe.utils import cint, cstr, flt, get_link_to_form, strip_html
+from frappe.utils import cint, cstr, flt, get_datetime, get_link_to_form, getdate, strip_html
 
+from erpnext.accounts.default_accounts import CASH, get_default_account
 from erpnext.accounts.doctype.mode_of_payment.mode_of_payment import validate_enabled_mode_of_payment
 
 
@@ -38,9 +39,7 @@ class POSService:
 	def _set_default_change_amount_account(self) -> None:
 		doc = self.doc
 		if not doc.account_for_change_amount:
-			doc.account_for_change_amount = frappe.get_cached_value(
-				"Company", doc.company, "default_cash_account"
-			)
+			doc.account_for_change_amount = get_default_account(doc.company, CASH)
 
 	def _ensure_pos_profile(self) -> bool:
 		"""Auto-pick a POS Profile for the company; return False if none could be found."""
@@ -89,6 +88,7 @@ class POSService:
 
 	def _copy_pos_profile_fields(self, pos, for_validate: bool) -> None:
 		doc = self.doc
+		previous_currency = doc.currency
 		for fieldname in (
 			"currency",
 			"letter_head",
@@ -103,6 +103,8 @@ class POSService:
 		):
 			if (not for_validate) or (for_validate and not doc.get(fieldname)):
 				doc.set(fieldname, pos.get(fieldname))
+		if doc.currency != previous_currency:
+			doc.conversion_rate = 0
 
 	def _set_selling_price_list(self, pos) -> None:
 		doc = self.doc
@@ -200,7 +202,7 @@ class POSService:
 		"""Validate payment modes and the amount paid on POS returns."""
 		doc = self.doc
 		# Consolidation posts payments already accepted on submitted POS invoices.
-		if not doc.get("is_consolidated"):
+		if not doc.flags.is_consolidated:
 			for payment in doc.get("payments") or []:
 				validate_enabled_mode_of_payment(payment.mode_of_payment)
 
@@ -278,7 +280,7 @@ class POSService:
 			)
 
 	def validate_pos_opening_entry(self) -> None:
-		"""Require exactly one current, open POS Opening Entry for the profile."""
+		"""Require an open session matching the invoice's posting date."""
 		doc = self.doc
 		opening_entries = frappe.get_all(
 			"POS Opening Entry",
@@ -300,7 +302,21 @@ class POSService:
 					"POS Profile - {0} has multiple open POS Opening Entries. Please close or cancel the existing entries before proceeding."
 				).format(doc.pos_profile),
 			)
-		if frappe.utils.get_date_str(opening_entries[0].get("period_start_date")) != frappe.utils.today():
+		opening_entry = opening_entries[0]
+		if doc.set_posting_time:
+			posting_datetime = get_datetime(f"{doc.posting_date} {doc.posting_time or '00:00:00'}")
+			if getdate(posting_datetime) != getdate(opening_entry.period_start_date) or (
+				posting_datetime < get_datetime(opening_entry.period_start_date)
+			):
+				frappe.throw(
+					_(
+						"Posting date and time must be on the same day as, and at or after, the start of POS Opening Entry {0}: {1}."
+					).format(opening_entry.name, opening_entry.period_start_date)
+				)
+			if getdate(posting_datetime) < getdate():
+				return
+
+		if getdate(opening_entry.period_start_date) != getdate():
 			frappe.throw(
 				title=_("Outdated POS Opening Entry"),
 				msg=_(
@@ -380,6 +396,16 @@ class POSService:
 		for entry in self.doc.payments:
 			if entry.amount > 0:
 				frappe.throw(_("Row #{0} (Payment Table): Amount must be negative").format(entry.idx))
+
+
+def check_mode_of_payment_permission(mode_of_payment: str) -> None:
+	if not frappe.get_list("Mode of Payment", filters={"name": mode_of_payment}, pluck="name", limit=1):
+		frappe.throw(
+			_("You do not have permission to select Mode of Payment {0}").format(
+				frappe.bold(mode_of_payment)
+			),
+			frappe.PermissionError,
+		)
 
 
 def get_bank_cash_account(mode_of_payment: str, company: str) -> dict:

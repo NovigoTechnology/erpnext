@@ -407,45 +407,55 @@ def get_count_on(account, fieldname, date):
 			as_dict=True,
 		)
 
+		if fieldname not in ("invoiced_amount", "payables"):
+			return len(entries)
+
+		dr_or_cr = "debit" if fieldname == "invoiced_amount" else "credit"
+		cr_or_dr = "credit" if fieldname == "invoiced_amount" else "debit"
+		invoice_entries = [
+			gle
+			for gle in entries
+			if (not gle.against_voucher)
+			or (gle.against_voucher_type in ["Sales Order", "Purchase Order"])
+			or (gle.against_voucher == gle.voucher_no and gle.get(dr_or_cr) > 0)
+		]
+		payments = get_gl_entries_against_vouchers({gle.voucher_no for gle in invoice_entries}, date)
+		currency_precision = get_currency_precision() or 2
+
 		count = 0
-		for gle in entries:
-			if fieldname not in ("invoiced_amount", "payables"):
+		for gle in invoice_entries:
+			payment_amount = sum(
+				flt(payment.get(cr_or_dr)) - flt(payment.get(dr_or_cr))
+				for payment in payments[(gle.voucher_no, gle.party)]
+				if payment.name != gle.name
+			)
+			outstanding_amount = flt(gle.get(dr_or_cr)) - flt(gle.get(cr_or_dr)) - payment_amount
+			if abs(flt(outstanding_amount)) > 0.1 / 10**currency_precision:
 				count += 1
-			else:
-				dr_or_cr = "debit" if fieldname == "invoiced_amount" else "credit"
-				cr_or_dr = "credit" if fieldname == "invoiced_amount" else "debit"
-				gl = frappe.qb.DocType("GL Entry")
-				amount_expr = (
-					Sum(gl.credit - gl.debit) if fieldname == "invoiced_amount" else Sum(gl.debit - gl.credit)
-				)
-
-				if (
-					(not gle.against_voucher)
-					or (gle.against_voucher_type in ["Sales Order", "Purchase Order"])
-					or (gle.against_voucher == gle.voucher_no and gle.get(dr_or_cr) > 0)
-				):
-					payment_amount = (
-						(
-							frappe.qb.from_(gl)
-							.select(amount_expr)
-							.where(
-								(gl.docstatus < 2)
-								& (gl.posting_date <= date)
-								& (gl.against_voucher == gle.voucher_no)
-								& (gl.party == gle.party)
-								& (gl.name != gle.name)
-							)
-							.run()[0][0]
-						)
-						or 0
-					)
-
-					outstanding_amount = flt(gle.get(dr_or_cr)) - flt(gle.get(cr_or_dr)) - payment_amount
-					currency_precision = get_currency_precision() or 2
-					if abs(flt(outstanding_amount)) > 0.1 / 10**currency_precision:
-						count += 1
 
 		return count
+
+
+def get_gl_entries_against_vouchers(voucher_nos: set[str], date) -> defaultdict:
+	"""GL entries up to date against the vouchers, keyed by (against voucher, party)."""
+	gl_entries = defaultdict(list)
+	if not voucher_nos:
+		return gl_entries
+
+	gl = frappe.qb.DocType("GL Entry")
+	for row in (
+		frappe.qb.from_(gl)
+		.select(gl.name, gl.against_voucher, gl.party, gl.debit, gl.credit)
+		.where(
+			(gl.docstatus < 2)
+			& (gl.posting_date <= date)
+			& (gl.against_voucher.isin(list(voucher_nos)))
+			& (gl.party.isnotnull())
+		)
+	).run(as_dict=True):
+		gl_entries[(row.against_voucher, row.party)].append(row)
+
+	return gl_entries
 
 
 @frappe.whitelist()
@@ -1110,13 +1120,86 @@ def remove_ref_doc_link_from_pe(
 	if not reference_rows:
 		return
 
+	# An invoice can consume an advance that was collected against an order. When
+	# the invoice is unlinked, put that allocation back on the order reference:
+	# the submitted Payment Entry still holds the money for its Payment Request.
+	transferred_rows = set()
+	for row in reference_rows:
+		if not (
+			row.payment_request
+			and row.advance_voucher_type
+			and row.advance_voucher_no
+			and row.allocated_amount
+		):
+			continue
+
+		advance_row = (
+			qb.from_(per)
+			.select(per.name, per.allocated_amount, per.payment_request)
+			.where(per.parent == row.parent)
+			.where(per.parenttype == "Payment Entry")
+			.where(per.reference_doctype == row.advance_voucher_type)
+			.where(per.reference_name == row.advance_voucher_no)
+			.where(per.docstatus == 1)
+		).run(as_dict=True)
+		advance_row = next((r for r in advance_row if r.payment_request == row.payment_request), None)
+		if advance_row:
+			(
+				qb.update(per)
+				.set(per.allocated_amount, per.allocated_amount + row.allocated_amount)
+				.where(per.name == advance_row.name)
+			).run()
+		else:
+			order_totals = frappe.db.get_value(
+				row.advance_voucher_type,
+				row.advance_voucher_no,
+				["company", "grand_total", "rounded_total", "base_grand_total", "base_rounded_total"],
+				as_dict=True,
+			)
+			payment_currencies = frappe.db.get_value(
+				"Payment Entry",
+				row.parent,
+				["payment_type", "paid_from_account_currency", "paid_to_account_currency"],
+				as_dict=True,
+			)
+			party_account_currency = (
+				payment_currencies.paid_from_account_currency
+				if payment_currencies.payment_type == "Receive"
+				else payment_currencies.paid_to_account_currency
+			)
+			company_currency = erpnext.get_company_currency(order_totals.company)
+			if party_account_currency == company_currency:
+				total_amount = order_totals.base_rounded_total or order_totals.base_grand_total
+			else:
+				total_amount = order_totals.rounded_total or order_totals.grand_total
+			advance_reference = frappe.get_doc(
+				{
+					"doctype": "Payment Entry Reference",
+					"parent": row.parent,
+					"parenttype": "Payment Entry",
+					"parentfield": "references",
+					"idx": row.idx,
+					"docstatus": 1,
+					"reference_doctype": row.advance_voucher_type,
+					"reference_name": row.advance_voucher_no,
+					"total_amount": total_amount,
+					"outstanding_amount": row.allocated_amount,
+					"allocated_amount": row.allocated_amount,
+					"payment_request": row.payment_request,
+					"account": row.account,
+					"exchange_rate": row.exchange_rate,
+				}
+			)
+			advance_reference.db_insert()
+		transferred_rows.add(row.name)
+
 	linked_pe = set()
-	row_names = set()
+	reference_amounts = {}
 	advance_vouchers = set()
 
 	for row in reference_rows:
 		linked_pe.add(row.parent)
-		row_names.add(row.name)
+		reference_amounts[row.name] = row.allocated_amount
 		if row.advance_voucher_type and row.advance_voucher_no:
 			advance_vouchers.add((row.advance_voucher_type, row.advance_voucher_no))
 
@@ -1125,7 +1208,9 @@ def remove_ref_doc_link_from_pe(
 	)
 
 	# Update payment request amount
-	update_payment_requests_as_per_pe_references(reference_rows, cancel=True)
+	update_payment_requests_as_per_pe_references(
+		[row for row in reference_rows if row.name not in transferred_rows], cancel=True
+	)
 
 	# Update allocated amounts and modified fields in one go
 	(
@@ -1133,7 +1218,7 @@ def remove_ref_doc_link_from_pe(
 		.set(per.allocated_amount, 0)
 		.set(per.modified, now())
 		.set(per.modified_by, frappe.session.user)
-		.where(per.name.isin(row_names))
+		.where(per.name.isin(list(reference_amounts)))
 		.where(per.parenttype == "Payment Entry")
 		.run()
 	)
@@ -1144,8 +1229,11 @@ def remove_ref_doc_link_from_pe(
 			pe_doc.set_amounts()
 
 			# Call cancel on only removed reference
-			references = [x for x in pe_doc.references if x.name in row_names]
-			[pe_doc.make_advance_gl_entries(x, cancel=1) for x in references]
+			for reference in pe_doc.references:
+				if reference.name in reference_amounts:
+					reference.allocated_amount = reference_amounts[reference.name]
+					pe_doc.make_advance_gl_entries(reference, cancel=1)
+					reference.allocated_amount = 0
 
 			pe_doc.clear_unallocated_reference_document_rows()
 			pe_doc.validate_payment_type_with_outstanding()
@@ -1186,6 +1274,11 @@ def repost_advance_payment_ledger(doc):
 
 @frappe.whitelist()
 def get_company_default(company: str, fieldname: str, ignore_validation: bool = False):
+	frappe.has_permission("Company", "read", doc=company, throw=True)
+	return _get_company_default(company, fieldname, ignore_validation)
+
+
+def _get_company_default(company: str, fieldname: str, ignore_validation: bool = False):
 	value = frappe.get_cached_value("Company", company, fieldname)
 
 	if not ignore_validation and not value:
@@ -1263,7 +1356,8 @@ def get_held_invoices(party_type, party):
 	if party_type == "Supplier":
 		held_invoices = frappe.get_all(
 			"Purchase Invoice",
-			filters={"on_hold": 1, "release_date": [">", nowdate()]},
+			filters={"on_hold": 1, "supplier": party},
+			or_filters=[["release_date", ">", nowdate()], ["release_date", "is", "not set"]],
 			pluck="name",
 		)
 		held_invoices = set(held_invoices)
@@ -1551,13 +1645,20 @@ def create_payment_gateway_account(gateway, payment_channel="Email", company=Non
 		bank_account = create_bank_account({"company_name": company, "bank_account": _(gateway)})
 
 	if not bank_account:
-		frappe.msgprint(_("Payment Gateway Account not created, please create one manually."))
+		frappe.msgprint(
+			_("Payment Gateway Account not created, please create one under a Payment Gateway manually.")
+		)
 		return
 
 	# if payment gateway account exists, return
 	if frappe.db.exists(
 		"Payment Gateway Account",
-		{"payment_gateway": gateway, "currency": bank_account.account_currency},
+		{
+			"parent": gateway,
+			"parenttype": "Payment Gateway",
+			"company": company,
+			"currency": bank_account.account_currency,
+		},
 	):
 		return
 
@@ -1565,8 +1666,10 @@ def create_payment_gateway_account(gateway, payment_channel="Email", company=Non
 		frappe.get_doc(
 			{
 				"doctype": "Payment Gateway Account",
+				"parent": gateway,
+				"parenttype": "Payment Gateway",
+				"parentfield": "payment_gateway_account",
 				"is_default": 1,
-				"payment_gateway": gateway,
 				"payment_account": bank_account.name,
 				"currency": bank_account.account_currency,
 				"payment_channel": payment_channel,
@@ -1728,6 +1831,9 @@ def repost_gle_for_stock_vouchers(
 		for voucher_type, voucher_no in stock_vouchers_chunk:
 			existing_gle = gle.get((voucher_type, voucher_no), [])
 			voucher_obj = frappe.get_lazy_doc(voucher_type, voucher_no)
+			if voucher_obj.docstatus != 1:
+				continue
+
 			# Some transactions post credit as negative debit, this is handled while posting GLE
 			# but while comparing we need to make sure it's flipped so comparisons are accurate
 			inventory_account_map = voucher_obj.get_inventory_account_map()
@@ -1805,12 +1911,16 @@ def sort_stock_vouchers_by_posting_date(
 	return sorted_vouchers
 
 
-def get_future_stock_vouchers(posting_date, posting_time, for_warehouses=None, for_items=None, company=None):
+def get_future_stock_vouchers(
+	posting_date, posting_time, for_warehouses=None, for_items=None, company=None, to_datetime=None
+):
 	posting_datetime = get_combine_datetime(posting_date, posting_time)
 
 	SLE = DocType("Stock Ledger Entry")
 
 	conditions = (SLE.posting_datetime >= posting_datetime) & (SLE.is_cancelled == 0)
+	if to_datetime:
+		conditions &= SLE.posting_datetime <= to_datetime
 	if for_items:
 		conditions &= SLE.item_code.isin(for_items)
 	if for_warehouses:
@@ -2185,7 +2295,13 @@ def get_advance_ledger_entry(
 
 
 def create_payment_ledger_entry(
-	gl_entries, cancel=0, adv_adj=0, update_outstanding="Yes", from_repost=0, partial_cancel=False
+	gl_entries,
+	cancel=0,
+	adv_adj=0,
+	update_outstanding="Yes",
+	from_repost=0,
+	partial_cancel=False,
+	posting_date=None,
 ):
 	if gl_entries:
 		ple_map = get_payment_ledger_entries(gl_entries, cancel=cancel)
@@ -2198,7 +2314,7 @@ def create_payment_ledger_entry(
 					delink_original_entry(ple, partial_cancel=partial_cancel)
 				else:
 					ple.delinked = 0
-					ple.posting_date = frappe.form_dict.get("posting_date") or getdate()
+					ple.posting_date = posting_date or getdate()
 				ple.flags.ignore_links = True
 
 			ple.flags.ignore_permissions = 1
@@ -2413,62 +2529,47 @@ class QueryPaymentLedger:
 			filter_on_against_voucher_no.append(ple.against_voucher_no.like(f"%{self.voucher_no}%"))
 
 		# build outstanding amount filter
-		filter_on_outstanding_amount = []
-		if self.min_outstanding:
-			if self.min_outstanding > 0:
-				filter_on_outstanding_amount.append(
-					Table("outstanding").amount_in_account_currency >= self.min_outstanding
-				)
-			else:
-				filter_on_outstanding_amount.append(
-					Table("outstanding").amount_in_account_currency <= self.min_outstanding
-				)
-		if self.max_outstanding:
-			if self.max_outstanding > 0:
-				filter_on_outstanding_amount.append(
-					Table("outstanding").amount_in_account_currency <= self.max_outstanding
-				)
-			else:
-				filter_on_outstanding_amount.append(
-					Table("outstanding").amount_in_account_currency >= self.max_outstanding
-				)
+		filter_on_outstanding_amount = self.get_outstanding_amount_filters(
+			Table("outstanding").amount_in_account_currency
+		)
 
 		if self.limit and self.get_invoices:
+			own_row = (ple.voucher_no == ple.against_voucher_no) & (
+				ple.voucher_type == ple.against_voucher_type
+			)
+			own_row_matches_filters = Criterion.all(
+				[own_row, *self.dimensions_filter, *self.voucher_posting_date]
+			)
+			outstanding_amount = Sum(ple.amount_in_account_currency)
 			outstanding_vouchers = (
 				qb.from_(ple)
 				.select(
 					ple.against_voucher_no.as_("voucher_no"),
-					Sum(ple.amount_in_account_currency).as_("amount_in_account_currency"),
-					Max(
-						Case().when(
-							(
-								(ple.voucher_no == ple.against_voucher_no)
-								& (ple.voucher_type == ple.against_voucher_type)
-							),
-							(ple.posting_date),
-						)
-					).as_("invoice_date"),
+					outstanding_amount.as_("amount_in_account_currency"),
+					Max(Case().when(own_row, ple.posting_date)).as_("invoice_date"),
 				)
 				.where(ple.delinked == 0)
 				.where(Criterion.all(filter_on_against_voucher_no))
 				.where(Criterion.all(self.common_filter))
-				.where(Criterion.all(self.dimensions_filter))
-				.where(Criterion.all(self.voucher_posting_date))
 				.groupby(
 					ple.account, ple.against_voucher_type, ple.against_voucher_no, ple.party_type, ple.party
 				)
 				# order by the select aliases (postgres can't ORDER BY a non-existent ple column)
 				.orderby(qb.Field("invoice_date"), qb.Field("voucher_no"))
 				# postgres HAVING can't reference a select alias; use the aggregate expression
-				.having(Sum(ple.amount_in_account_currency) > 0)
+				.having(outstanding_amount > 0)
+				.having(Criterion.all(self.get_outstanding_amount_filters(outstanding_amount)))
+				.having(Max(Case().when(own_row_matches_filters, 1).else_(0)) == 1)
 				.limit(self.limit)
 				.run()
 			)
-			if outstanding_vouchers:
-				filter_on_voucher_no.append(ple.voucher_no.isin([x[0] for x in outstanding_vouchers]))
-				filter_on_against_voucher_no.append(
-					ple.against_voucher_no.isin([x[0] for x in outstanding_vouchers])
-				)
+			if not outstanding_vouchers:
+				return
+
+			filter_on_voucher_no.append(ple.voucher_no.isin([x[0] for x in outstanding_vouchers]))
+			filter_on_against_voucher_no.append(
+				ple.against_voucher_no.isin([x[0] for x in outstanding_vouchers])
+			)
 
 		# build query for voucher amount
 		# account is grouped, not aggregated: it is a join key against the outstanding CTE below, and
@@ -2647,6 +2748,18 @@ class QueryPaymentLedger:
 
 		return self.voucher_outstandings
 
+	def get_outstanding_amount_filters(self, amount):
+		filters = []
+		if self.min_outstanding:
+			filters.append(
+				amount >= self.min_outstanding if self.min_outstanding > 0 else amount <= self.min_outstanding
+			)
+		if self.max_outstanding:
+			filters.append(
+				amount <= self.max_outstanding if self.max_outstanding > 0 else amount >= self.max_outstanding
+			)
+		return filters
+
 
 def create_gain_loss_journal(
 	company,
@@ -2730,6 +2843,19 @@ def create_gain_loss_journal(
 
 def get_party_types_from_account_type(account_type):
 	return frappe.db.get_all("Party Type", {"account_type": account_type}, pluck="name")
+
+
+def get_voucher_values(vouchers, fields: list) -> dict:
+	"""`fields` of each (doctype, name) in `vouchers`, keyed by (doctype, name). One query per doctype."""
+	names_by_doctype = {}
+	for doctype, name in vouchers:
+		names_by_doctype.setdefault(doctype, set()).add(name)
+
+	values = {}
+	for doctype, names in names_by_doctype.items():
+		for row in frappe.get_all(doctype, filters={"name": ["in", list(names)]}, fields=["name", *fields]):
+			values[(doctype, row.name)] = row
+	return values
 
 
 def get_advance_payment_doctypes(payment_type=None):

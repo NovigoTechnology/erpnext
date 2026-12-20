@@ -348,7 +348,7 @@ class Account(NestedSet):
 				throw(
 					msg.format(
 						frappe.bold(self.name),
-						frappe.bold(default_account_fields.get(d)),
+						frappe.bold(_(default_account_fields.get(d))),
 						frappe.bold(self.company),
 					)
 				)
@@ -681,7 +681,9 @@ def merge_account(old: str, new: str):
 	validate_balance_after_merge(old_account, new_account)
 
 	if old_account.is_group and old in get_ancestors_of("Account", new):
-		new_account.db_set("parent_account", frappe.get_cached_value("Account", old, "parent_account"))
+		moved_account = frappe.get_doc("Account", new)
+		moved_account.parent_account = frappe.get_cached_value("Account", old, "parent_account")
+		moved_account.save()
 
 	frappe.rename_doc("Account", old, new, merge=1, force=1)
 
@@ -799,6 +801,10 @@ def _ensure_idle_system():
 
 
 def get_company_default_account_fields():
+	"""Return {fieldname: label} of the Company default accounts that block disabling an Account.
+
+	This is a subset of the registry. A new entry blocks more accounts, so it changes behavior.
+	"""
 	return {
 		"default_bank_account": "Default Bank Account",
 		"default_cash_account": "Default Cash Account",

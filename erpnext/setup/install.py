@@ -17,6 +17,7 @@ from frappe.permissions import (
 )
 from frappe.utils import cint
 
+from erpnext.manufacturing.doctype.workstation_type.workstation_type import create_default_workstation_types
 from erpnext.setup.doctype.incoterm.incoterm import create_incoterms
 
 from .default_success_action import get_default_success_action
@@ -36,22 +37,26 @@ def after_install():
 	create_print_setting_custom_fields()
 	create_marketing_campaign_custom_fields()
 	create_address_and_contact_custom_fields()
+	setup_company_address_permissions()
 	create_custom_company_links()
 	add_all_roles_to("Administrator")
 	create_default_success_action()
 	create_incoterms()
+	create_default_workstation_types()
 	create_default_role_profiles()
 	add_company_to_session_defaults()
 	add_standard_navbar_items()
 	add_app_name()
 	update_roles()
-	grant_address_read_to_accounts_manager()
 	make_default_operations()
 	update_pegged_currencies()
 	set_default_print_formats()
 	toggle_hidden_fields()
 	# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- after_install
 	frappe.db.commit()
+
+	if "payments" in frappe.get_installed_apps():
+		frappe.get_attr("payments.utils.make_payments_erpnext_custom_fields")()
 
 
 def grant_address_read_to_accounts_manager():
@@ -238,6 +243,7 @@ def create_address_and_contact_custom_fields():
 					"fieldtype": "Check",
 					"default": "0",
 					"insert_after": "linked_with",
+					"permlevel": 1,
 				},
 			],
 			"Contact": [
@@ -250,6 +256,15 @@ def create_address_and_contact_custom_fields():
 			],
 		}
 	)
+
+
+def setup_company_address_permissions():
+	"""Only Accounts Manager and System Manager may mark an address as the company's own (permlevel 1)."""
+	grant_address_read_to_accounts_manager()
+
+	for role in ("System Manager", "Accounts Manager"):
+		add_permission("Address", role, 1)
+		update_permission_property("Address", role, 1, "write", 1)
 
 
 def create_default_success_action():
@@ -358,7 +373,12 @@ def add_app_name():
 def update_roles():
 	website_user_roles = ("Customer", "Supplier")
 	for role in website_user_roles:
-		frappe.db.set_value("Role", role, "desk_access", 0)
+		if frappe.db.exists("Role", role):
+			frappe.db.set_value("Role", role, "desk_access", 0)
+		else:
+			frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 0}).insert(
+				ignore_permissions=True
+			)
 
 
 def create_default_role_profiles():
@@ -516,3 +536,18 @@ def after_app_uninstall(app_name=None):
 		disable_frappe_crm_data_synchronization_on_crm_uninstall()
 
 		frappe.db.commit()  # nosemgrep
+
+	if app_name == "mint":
+		delete_mint_rule_link_fields()
+		frappe.db.commit()  # nosemgrep
+
+
+def delete_mint_rule_link_fields():
+	# Mint leaves its rule link field on Bank Transaction after uninstall, breaking saves and list views
+	if frappe.db.exists("DocType", "Mint Bank Transaction Rule"):
+		return
+
+	for name in frappe.get_all(
+		"Custom Field", filters={"options": "Mint Bank Transaction Rule"}, pluck="name"
+	):
+		frappe.delete_doc("Custom Field", name, ignore_permissions=True)

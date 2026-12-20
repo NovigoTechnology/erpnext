@@ -3,6 +3,7 @@
 
 
 import json
+from unittest.mock import patch
 
 import frappe
 from frappe import qb
@@ -29,6 +30,7 @@ from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
 from erpnext.stock.get_item_details import get_item_details, get_item_tax_map, get_item_tax_template
 from erpnext.tests.assertions import assert_raises_with_savepoint
 from erpnext.tests.utils import ERPNextTestSuite
+from erpnext.utilities.transaction_base import get_whole_number_uoms
 
 
 def make_item(item_code=None, properties=None, uoms=None, barcode=None):
@@ -92,6 +94,45 @@ class TestItem(ERPNextTestSuite):
 	def setUp(self):
 		super().setUp()
 		frappe.flags.attribute_values = None
+
+	def test_customer_provided_flag_is_locked_after_stock_transactions(self):
+		item = make_item(properties={"is_stock_item": 1, "valuation_rate": 10})
+		make_stock_entry(item_code=item.name, target="_Test Warehouse - _TC", qty=1, rate=10)
+
+		item.reload()
+		item.update(
+			{
+				"is_customer_provided_item": 1,
+				"is_purchase_item": 0,
+				"valuation_rate": 0,
+				"customer": "_Test Customer",
+			}
+		)
+		self.assertRaises(frappe.ValidationError, item.save)
+
+	def test_non_stock_item_has_no_batch_flags(self):
+		item = make_item(properties={"is_stock_item": 0, "has_batch_no": 1, "create_new_batch": 1})
+		self.assertEqual((item.has_batch_no, item.create_new_batch), (0, 0))
+
+		item.update({"has_batch_no": 1, "create_new_batch": 1})
+		item.save()
+		self.assertEqual((item.has_batch_no, item.create_new_batch), (0, 0))
+
+	def test_old_non_stock_batch_item_with_transactions_can_be_saved(self):
+		from erpnext.stock.doctype.delivery_note.test_delivery_note import create_delivery_note
+
+		item = make_item(properties={"is_stock_item": 0})
+		item.db_set({"has_batch_no": 1, "create_new_batch": 1})
+		create_delivery_note(item_code=item.name, qty=1, rate=10)
+
+		item.reload()
+		item.description = "Edited"
+		item.save()
+		self.assertEqual(item.has_batch_no, 1)
+
+		item.create_new_batch = 0
+		item.save()
+		self.assertEqual((item.has_batch_no, item.create_new_batch), (1, 0))
 
 	def test_merge_rename_runs_duplicate_stock_reco_check(self):
 		# after_rename(merge=True) calls validate_duplicate_item_in_stock_reconciliation, whose query
@@ -319,29 +360,52 @@ class TestItem(ERPNextTestSuite):
 			)
 
 		data = expected_item_tax_template[-2]
+		sales_order_ctx = {
+			"company": "_Test Company",
+			"price_list": "_Test Price List",
+			"currency": "INR",
+			"doctype": "Sales Order",
+			"conversion_rate": 1,
+			"price_list_currency": "INR",
+			"plc_conversion_rate": 1,
+			"order_type": "Sales",
+			"customer": "_Test Customer",
+			"conversion_factor": 1,
+			"price_list_uom_dependant": 1,
+			"ignore_pricing_rule": 1,
+		}
 		details = get_item_details(
-			frappe._dict(
-				{
-					"item_code": data["item_code"],
-					"tax_category": data["tax_category"],
-					"company": "_Test Company",
-					"price_list": "_Test Price List",
-					"currency": "INR",
-					"doctype": "Sales Order",
-					"conversion_rate": 1,
-					"price_list_currency": "INR",
-					"plc_conversion_rate": 1,
-					"order_type": "Sales",
-					"customer": "_Test Customer",
-					"conversion_factor": 1,
-					"price_list_uom_dependant": 1,
-					"ignore_pricing_rule": 1,
-				}
-			)
+			frappe._dict(sales_order_ctx, item_code=data["item_code"], tax_category=data["tax_category"])
 		)
 
 		self.assertEqual(details.item_tax_template, data["item_tax_template"])
 		self.assertEqual(json.loads(details.item_tax_rate), expected_item_tax_map[details.item_tax_template])
+
+		# template is taxed @ 20, its item group @ 10, so the result shows which one a variant uses
+		template = make_item(
+			"_Test Variant Item With Item Tax Template",
+			{
+				"item_group": "_Test Item Group Tax Parent",
+				"has_variants": 1,
+				"attributes": [{"attribute": "Test Size"}],
+				"taxes": [{"item_tax_template": "_Test Account Excise Duty @ 20 - _TC"}],
+			},
+		)
+		variant = create_variant(template.name, {"Test Size": "Large"})
+		# Item Variant Settings may copy the template's taxes; clear them as an admin would
+		variant.taxes = []
+		variant.insert()
+
+		# a variant without taxes falls back to its item group, not its template, on every path
+		self.assertEqual(
+			get_item_tax_template(
+				frappe._dict(item_code=variant.name, tax_category="", company="_Test Company")
+			),
+			"_Test Account Excise Duty @ 10 - _TC",
+		)
+		details = get_item_details(frappe._dict(sales_order_ctx, item_code=variant.name, tax_category=""))
+		self.assertEqual(details.item_tax_template, "_Test Account Excise Duty @ 10 - _TC")
+		self.assertEqual(frappe.get_cached_doc("Item", variant.name).taxes, [])
 
 	def test_item_follows_item_group_tax_changes(self):
 		item_group = frappe.get_doc(
@@ -431,7 +495,11 @@ class TestItem(ERPNextTestSuite):
 			self.assertEqual(value, purchase_item_details.get(key))
 
 	def test_set_item_default_refreshes_cached_item(self):
-		item = make_item(properties={"item_defaults": [{"company": "_Test Company"}]})
+		item = make_item(
+			properties={
+				"item_defaults": [{"company": "_Test Company", "default_warehouse": "_Test Warehouse - _TC"}]
+			}
+		)
 
 		set_item_default(item.name, "_Test Company", "income_account", "_Test Account Sales - _TC")
 
@@ -1096,6 +1164,28 @@ class TestItem(ERPNextTestSuite):
 
 		self.assertFalse(frappe.db.exists("Item", "Test Item Bundle Item 1"))
 
+	def test_whole_number_uom_lookup_refreshes_after_changes(self):
+		uom = frappe.get_doc(
+			{"doctype": "UOM", "uom_name": frappe.generate_hash(length=10), "must_be_whole_number": 1}
+		).insert()
+		uoms = [uom.name, "Nos", None, uom.name]
+		whole_number_uoms = get_whole_number_uoms(uoms)
+		self.assertIn(uom.name, whole_number_uoms)
+		with patch.object(frappe.db, "sql", wraps=frappe.db.sql) as queries:
+			self.assertEqual(get_whole_number_uoms(reversed(uoms)), whole_number_uoms)
+			self.assertEqual(queries.call_count, 0)
+		whole_number_uoms.clear()
+		self.assertIn(uom.name, get_whole_number_uoms(uoms))
+
+		frappe.db.savepoint("whole_number_uom")
+		uom.must_be_whole_number = 0
+		uom.save()
+		self.assertNotIn(uom.name, get_whole_number_uoms(uoms))
+		frappe.db.rollback(save_point="whole_number_uom")
+		self.assertIn(uom.name, get_whole_number_uoms(uoms))
+		frappe.delete_doc("UOM", uom.name)
+		self.assertNotIn(uom.name, get_whole_number_uoms(uoms))
+
 	def test_uom_conversion_factor(self):
 		if frappe.db.exists("Item", "Test Item UOM"):
 			frappe.delete_doc("Item", "Test Item UOM")
@@ -1262,6 +1352,22 @@ class TestItem(ERPNextTestSuite):
 
 		self.assertRaises(frappe.ValidationError, frappe.rename_doc, "Item", item, template, merge=True)
 
+	def test_item_can_be_merged_into_a_variant(self):
+		template = make_item(
+			properties={
+				"is_stock_item": 1,
+				"has_variants": 1,
+				"attributes": [{"attribute": "Test Size"}],
+			}
+		).name
+		variant = create_variant(template, {"Test Size": "Large"})
+		variant.save()
+		item = make_item(properties={"is_stock_item": 1}).name
+
+		frappe.rename_doc("Item", item, variant.name, merge=True)
+
+		self.assertFalse(frappe.db.exists("Item", item))
+
 	def test_add_item_barcode(self):
 		# Clean up
 		item_code = "Test Item Barcode"
@@ -1418,6 +1524,22 @@ class TestItem(ERPNextTestSuite):
 			[(row.uom, row.conversion_factor) for row in item.uoms],
 			[("Nos", 1)],
 		)
+
+	def test_uom_used_by_item_price_cannot_be_removed(self):
+		item = make_item(uoms=[{"uom": "Box", "conversion_factor": 12}])
+		frappe.get_doc(
+			{
+				"doctype": "Item Price",
+				"item_code": item.name,
+				"price_list": "_Test Price List",
+				"uom": "Box",
+				"price_list_rate": 1200,
+			}
+		).insert()
+
+		item.reload()
+		item.uoms = [row for row in item.uoms if row.uom != "Box"]
+		self.assertRaises(frappe.ValidationError, item.save)
 
 	def test_validate_stock_item(self):
 		self.assertRaises(frappe.ValidationError, validate_is_stock_item, "_Test Non Stock Item")
@@ -1833,6 +1955,72 @@ class TestItem(ERPNextTestSuite):
 		doc.has_serial_no = 0
 		doc.save()
 		self.assertEqual(frappe.db.get_value("Item", item, "has_serial_no"), 0)
+
+	def test_faulty_serial_and_batch_series_are_rejected(self):
+		serial = {"is_stock_item": 1, "has_serial_no": 1}
+		batch = {"is_stock_item": 1, "has_batch_no": 1, "create_new_batch": 1}
+		faulty = [
+			(serial, "serial_no_series", "-.####", "no letters or numbers before the running number"),
+			(serial, "serial_no_series", ".####", "no letters or numbers before the running number"),
+			(serial, "serial_no_series", "-", "no letters or numbers before the running number"),
+			(serial, "serial_no_series", "SN-####", "SN-.####"),
+			(serial, "serial_no_series", "SN.-####", "SN.-.####"),
+			(serial, "serial_no_series", "SN-.####.##", "more than one running number"),
+			(serial, "serial_no_series", "SN@.####", "cannot be used"),
+			(serial, "serial_no_series", "{item_code}-.####", "{item_code}.-"),
+			(serial, "serial_no_series", "{item_code.####", "missing an opening"),
+			(serial, "serial_no_series", "{item_cod}.-.####", "Did you mean <strong>{item_code}</strong>"),
+			(batch, "batch_number_series", "{item_code}.-.####", "Did you mean <strong>{item}</strong>"),
+			(batch, "batch_number_series", "-.####", "no letters or numbers before the running number"),
+			(batch, "batch_number_series", "{item_code}-.####", "Did you mean <strong>{item}</strong>"),
+		]
+
+		for properties, fieldname, series, expected in faulty:
+			with self.subTest(series=series, fieldname=fieldname):
+				item = frappe.new_doc("Item", item_group="Products", **properties)
+				item.item_code = frappe.generate_hash(length=16)
+				item.set(fieldname, series)
+				with self.assertRaises(frappe.ValidationError) as error:
+					item.insert()
+
+				self.assertIn("Serial Nos / Batches", str(error.exception))
+				self.assertIn(expected, str(error.exception))
+
+	def test_valid_serial_and_batch_series_are_accepted(self):
+		valid = [
+			"SN-.####",
+			" SN-.#### ",
+			"SN-",
+			"YYYY.-.####",
+			"{item_code}.-.####",
+			"SN-.#####.-.A",
+		]
+
+		for series in valid:
+			with self.subTest(series=series):
+				item = make_item(
+					properties={
+						"is_stock_item": 1,
+						"has_serial_no": 1,
+						"serial_no_series": series,
+						"has_batch_no": 1,
+						"create_new_batch": 1,
+						"batch_number_series": series.replace("item_code", "item"),
+					}
+				)
+				self.assertEqual(item.serial_no_series, series.strip())
+
+	def test_existing_item_with_faulty_series_cannot_be_saved(self):
+		item = make_item(properties={"is_stock_item": 1, "has_serial_no": 1, "serial_no_series": "TFS-.####"})
+		frappe.db.set_value("Item", item.name, "serial_no_series", "-.####")
+
+		item.reload()
+		item.description = "Changed"
+		self.assertRaises(frappe.ValidationError, item.save)
+
+		item.reload()
+		item.serial_no_series = "TFS-.####"
+		item.save()
 
 
 def set_item_variant_settings(fields):

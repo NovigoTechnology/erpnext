@@ -4,11 +4,18 @@
 	"plugins": [
 		["@semantic-release/commit-analyzer", {
 			"preset": "angular",
+			"parserOpts": {
+				"breakingHeaderPattern": "^(\\w*)(?:\\((.*)\\))?!: (.*)$"
+			},
 			"releaseRules": [
-				{"breaking": true, "release": false}
+				{"breaking": true, "release": "minor"}
 			]
 		}],
-		"@semantic-release/release-notes-generator",
+		["@semantic-release/release-notes-generator", {
+			"parserOpts": {
+				"breakingHeaderPattern": "^(\\w*)(?:\\((.*)\\))?!: (.*)$"
+			}
+		}],
 		[
 			"@semantic-release/exec", {
 				"prepareCmd": 'sed -ir -E "s/\"[0-9]+\.[0-9]+\.[0-9]+(\\+Novigo)?\"/\"${nextRelease.version}+Novigo\"/" erpnext/__init__.py'

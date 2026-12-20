@@ -14,6 +14,7 @@ from frappe.utils import (
 	add_days,
 	cint,
 	get_datetime,
+	get_email_addresses,
 	get_link_to_form,
 	get_weekday,
 	getdate,
@@ -37,9 +38,11 @@ from erpnext.stock.doctype.stock_ledger_entry.stock_ledger_entry import check_st
 from erpnext.stock.stock_ledger import (
 	get_affected_transactions,
 	get_item_wh_first_reposted_from_reposting_data,
+	get_item_wh_reposted_till_from_reposting_data,
 	get_items_to_be_repost,
+	get_reposted_till_condition,
 	get_reposting_data,
-	is_transfer_stock_entry,
+	is_covered_till,
 	repost_future_sle,
 )
 from erpnext.stock.utils import get_combine_datetime
@@ -64,6 +67,7 @@ class RepostItemValuation(Document):
 		amended_from: DF.Link | None
 		based_on: DF.Literal["Transaction", "Item and Warehouse"]
 		company: DF.Link | None
+		created_by_scheduler: DF.Check
 		current_index: DF.Int
 		error_log: DF.LongText | None
 		gl_reposting_index: DF.Int
@@ -76,6 +80,7 @@ class RepostItemValuation(Document):
 		repost_only_accounting_ledgers: DF.Check
 		reposting_data_file: DF.Attach | None
 		reposting_reference: DF.Data | None
+		skip_unchanged_entries: DF.Check
 		status: DF.Literal["Queued", "In Progress", "Completed", "Skipped", "Failed", "Cancelled"]
 		total_reposting_count: DF.Int
 		total_vouchers: DF.Int
@@ -159,7 +164,7 @@ class RepostItemValuation(Document):
 		if self.recalculate_valuation_rate and not self.can_recalculate_valuation_rate():
 			frappe.throw(
 				_(
-					"Recalculate Valuation Rate is only allowed for a Purchase Receipt, a Purchase Invoice with Update Stock or a Stock Entry with no row that has both a Source and Target Warehouse"
+					"Recalculate Valuation Rate is only allowed for a Purchase Receipt or a Purchase Invoice with Update Stock"
 				)
 			)
 
@@ -173,9 +178,6 @@ class RepostItemValuation(Document):
 		if self.voucher_type == "Purchase Invoice":
 			return bool(frappe.db.get_value("Purchase Invoice", self.voucher_no, "update_stock"))
 
-		if self.voucher_type == "Stock Entry":
-			return not is_transfer_stock_entry(self.voucher_no)
-
 		return False
 
 	def validate_recreate_stock_ledgers(self):
@@ -186,8 +188,19 @@ class RepostItemValuation(Document):
 		if self.based_on == "Item and Warehouse":
 			items.append(self.item_code)
 		else:
-			items = get_items_to_be_repost(self.voucher_type, self.voucher_no)
-			items = list(set([d.item_code for d in items]))
+			items = [d.item_code for d in get_items_to_be_repost(self.voucher_type, self.voucher_no)]
+			# the voucher's stock ledger entries may be the ones to recreate, so they can be missing
+			items += frappe.get_all(
+				"Serial and Batch Bundle",
+				filters={
+					"voucher_type": self.voucher_type,
+					"voucher_no": self.voucher_no,
+					"docstatus": 1,
+					"is_cancelled": 0,
+				},
+				pluck="item_code",
+			)
+			items = list(set(items))
 
 		if serial_batch_items := frappe.get_all(
 			"Item", or_filters={"has_serial_no": 1, "has_batch_no": 1}, filters={"name": ("in", items)}
@@ -456,7 +469,7 @@ class RepostItemValuation(Document):
 			return
 
 		riv = frappe.qb.DocType("Repost Item Valuation")
-		(
+		query = (
 			frappe.qb.update(riv)
 			.set(riv.status, "Skipped")
 			.where(
@@ -475,7 +488,15 @@ class RepostItemValuation(Document):
 				& (riv.based_on == "Item and Warehouse")
 				& (riv.creation <= self.get_repost_started_at())
 			)
-		).run()
+		)
+
+		if reposted_till := self.get_item_wh_reposted_till().get((self.item_code, self.warehouse)):
+			query = query.where(get_reposted_till_condition(riv, reposted_till))
+
+		query.run()
+
+	def get_item_wh_reposted_till(self):
+		return self.flags.item_wh_reposted_till or {}
 
 	def get_repost_started_at(self):
 		return self.flags.repost_started_at or now()
@@ -540,11 +561,16 @@ class RepostItemValuation(Document):
 			return
 
 		source_datetime = get_combine_datetime(self.posting_date, self.posting_time)
-		mark_covered_item_reposts(self.name, coverage, source_datetime, self.get_repost_started_at())
+		reposted_till = self.get_item_wh_reposted_till()
+		mark_covered_item_reposts(
+			self.name, coverage, source_datetime, self.get_repost_started_at(), reposted_till
+		)
 
 		affected = get_affected_transactions(self)
 		if affected:
-			mark_covered_transaction_reposts(self, coverage, affected, self.get_repost_started_at())
+			mark_covered_transaction_reposts(
+				self, coverage, affected, self.get_repost_started_at(), reposted_till
+			)
 
 	def _recalculate_valuation_rate(self):
 		doc = frappe.get_doc(self.voucher_type, self.voucher_no)
@@ -619,6 +645,7 @@ def get_mergeable_item_reposts(doc):
 			& (riv.creation <= doc.get_repost_started_at())
 			& (riv.allow_negative_stock == doc.allow_negative_stock)
 			& (riv.allow_zero_rate == doc.allow_zero_rate)
+			& (riv.skip_unchanged_entries == doc.skip_unchanged_entries)
 			& (riv.via_landed_cost_voucher == 0)
 			& (riv.recalculate_valuation_rate == 0)
 			& (riv.recreate_stock_ledgers == 0)
@@ -655,12 +682,13 @@ def get_queued_item_reposts(source_name, item_codes, started_at=None):
 			"via_landed_cost_voucher": 0,
 			"item_code": ("in", item_codes),
 		},
-		fields=["name", "item_code", "warehouse", "posting_date", "posting_time"],
+		fields=["name", "item_code", "warehouse", "posting_date", "posting_time", "skip_unchanged_entries"],
 	)
 
 
-def mark_covered_item_reposts(source_name, coverage, source_datetime, started_at=None):
+def mark_covered_item_reposts(source_name, coverage, source_datetime, started_at=None, reposted_till=None):
 	item_codes = {item_code for item_code, _ in coverage}
+	skipped = []
 
 	for row in get_queued_item_reposts(source_name, list(item_codes), started_at):
 		from_datetime = coverage.get((row.item_code, row.warehouse))
@@ -671,8 +699,17 @@ def mark_covered_item_reposts(source_name, coverage, source_datetime, started_at
 		if get_datetime(row_datetime) < get_datetime(source_datetime):
 			continue
 
-		if get_datetime(from_datetime) <= get_datetime(row_datetime):
-			frappe.db.set_value("Repost Item Valuation", row.name, "status", "Skipped")
+		if get_datetime(from_datetime) <= get_datetime(row_datetime) and is_covered_till(
+			row, row_datetime, (reposted_till or {}).get((row.item_code, row.warehouse))
+		):
+			skipped.append(row.name)
+
+	mark_reposts_skipped(skipped)
+
+
+def mark_reposts_skipped(names):
+	if names:
+		frappe.db.set_value("Repost Item Valuation", {"name": ("in", names)}, "status", "Skipped")
 
 
 def get_queued_transaction_reposts(source_name, voucher_nos, started_at=None):
@@ -690,7 +727,14 @@ def get_queued_transaction_reposts(source_name, voucher_nos, started_at=None):
 			"via_landed_cost_voucher": 0,
 			"voucher_no": ("in", list(voucher_nos)),
 		},
-		fields=["name", "voucher_type", "voucher_no", "posting_date", "posting_time"],
+		fields=[
+			"name",
+			"voucher_type",
+			"voucher_no",
+			"posting_date",
+			"posting_time",
+			"skip_unchanged_entries",
+		],
 	)
 
 
@@ -741,12 +785,13 @@ def is_transaction_repost_covered(items, acc, row_datetime):
 	return True
 
 
-def mark_covered_transaction_reposts(source, coverage, affected, started_at=None):
+def mark_covered_transaction_reposts(source, coverage, affected, started_at=None, reposted_till=None):
 	source_datetime = get_combine_datetime(source.posting_date, source.posting_time)
 	voucher_nos = {voucher_no for _, voucher_no in affected}
 
 	rows = get_queued_transaction_reposts(source.name, voucher_nos, started_at)
 	items_by_voucher = get_repost_items_by_voucher(rows)
+	skipped = []
 
 	for row in rows:
 		if (row.voucher_type, row.voucher_no) not in affected:
@@ -756,16 +801,31 @@ def mark_covered_transaction_reposts(source, coverage, affected, started_at=None
 		if get_datetime(row_datetime) < get_datetime(source_datetime):
 			continue
 
-		acc = accumulate_repost_coverage(row.name, coverage, row_datetime)
+		covered = {
+			key: from_datetime
+			for key, from_datetime in coverage.items()
+			if is_covered_till(row, row_datetime, (reposted_till or {}).get(key))
+		}
+		acc = accumulate_repost_coverage(row.name, covered, row_datetime)
 		items = items_by_voucher.get((row.voucher_type, row.voucher_no))
 		if is_transaction_repost_covered(items, acc, row_datetime):
-			frappe.db.set_value("Repost Item Valuation", row.name, "status", "Skipped")
-			frappe.cache().delete_value(repost_coverage_cache_key(row.name))
+			skipped.append(row.name)
+
+	mark_reposts_skipped(skipped)
+	frappe.cache().delete_value([repost_coverage_cache_key(name) for name in skipped])
 
 
 def on_doctype_update():
 	frappe.db.add_index("Repost Item Valuation", ["warehouse", "item_code"], "item_warehouse")
 	frappe.db.add_index("Repost Item Valuation", ["voucher_no", "voucher_type", "status"], "voucher_status")
+
+	if frappe.db.db_type == "postgres":
+		frappe.db.add_index(
+			"Repost Item Valuation",
+			["company", "posting_date"],
+			index_name="riv_open",
+			where="docstatus = 1 and status in ('Queued', 'In Progress')",
+		)
 
 
 def repost(doc):
@@ -785,10 +845,7 @@ def repost(doc):
 			# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- background job saves progress or failure status
 			frappe.db.commit()
 
-		if (
-			doc.voucher_type in ["Purchase Receipt", "Purchase Invoice", "Stock Entry"]
-			and doc.recalculate_valuation_rate
-		):
+		if doc.voucher_type in ["Purchase Receipt", "Purchase Invoice"] and doc.recalculate_valuation_rate:
 			doc._recalculate_valuation_rate()
 
 		if doc.recreate_stock_ledgers:
@@ -798,6 +855,7 @@ def repost(doc):
 			repost_gl_entries(doc)
 		else:
 			repost_sl_entries(doc)
+			doc.flags.item_wh_reposted_till = get_item_wh_reposted_till_from_reposting_data(doc)
 			vouchers = get_reposted_vouchers(doc)
 			repost_gl_entries(doc, vouchers)
 			update_consumed_material_cost_for_vouchers(vouchers)
@@ -947,15 +1005,12 @@ def _get_directly_dependent_vouchers(doc):
 		items.update(doc_items)
 		warehouses.update(doc_warehouses)
 
-		sles = get_items_to_be_repost(doc.voucher_type, doc.voucher_no)
-		sle_items = {sle.item_code for sle in sles}
-		sle_warehouses = {sle.warehouse for sle in sles}
-		items.update(sle_items)
-		warehouses.update(sle_warehouses)
+		repost_items = get_items_to_be_repost(doc.voucher_type, doc.voucher_no)
 	else:
-		for row in doc.get_item_reposts():
-			items.add(row.item_code)
-			warehouses.add(row.warehouse)
+		repost_items = doc.get_item_reposts()
+
+	items.update(row.item_code for row in repost_items)
+	warehouses.update(row.warehouse for row in repost_items)
 
 	affected_vouchers = get_future_stock_vouchers(
 		posting_date=doc.posting_date,
@@ -963,8 +1018,20 @@ def _get_directly_dependent_vouchers(doc):
 		for_warehouses=list(warehouses),
 		for_items=list(items),
 		company=doc.company,
+		to_datetime=get_reposted_till(doc, repost_items),
 	)
 	return affected_vouchers
+
+
+def get_reposted_till(doc, repost_items):
+	if not cint(erpnext.is_perpetual_inventory_enabled(doc.company)):
+		return
+
+	reposted_till = [
+		doc.get_item_wh_reposted_till().get((row.item_code, row.warehouse)) for row in repost_items
+	]
+	if reposted_till and all(reposted_till):
+		return max(get_datetime(till) for till in reposted_till)
 
 
 def _update_post_delivery_billed_vouchers(transactions: list) -> None:
@@ -986,18 +1053,21 @@ def _update_post_delivery_billed_vouchers(transactions: list) -> None:
 	si = DocType("Sales Invoice")
 	dni = DocType("Delivery Note Item")
 
-	query = (
+	invoice_items = (
 		frappe.qb.from_(sii)
 		.inner_join(si)
 		.on(si.name == sii.parent)
-		.left_join(dni)
-		.on(dni.name == sii.dn_detail)
 		.select(sii.parenttype, sii.parent)
-		.where((sii.delivery_note.isin(dn_vouchers) | dni.parent.isin(dn_vouchers)) & (si.docstatus == 1))
-		.groupby(sii.parenttype, sii.parent)
+		.where(si.docstatus == 1)
 	)
 
-	result = query.run(as_dict=True)
+	# UNION, not OR, so each side can use its own index
+	billed_against_note = invoice_items.where(sii.delivery_note.isin(dn_vouchers))
+	billed_against_note_item = (
+		invoice_items.inner_join(dni).on(dni.name == sii.dn_detail).where(dni.parent.isin(dn_vouchers))
+	)
+
+	result = billed_against_note.union(billed_against_note_item).run(as_dict=True)
 
 	si_vouchers = {(d.parenttype, d.parent) for d in result}
 	existing = set(transactions)
@@ -1020,7 +1090,7 @@ def notify_error_to_stock_managers(doc, traceback):
 			"Please check the error message and take necessary actions to fix the error and then restart the reposting again."
 		)
 	)
-	frappe.sendmail(recipients=recipients, subject=subject, message=message)
+	frappe.sendmail(recipients=get_email_addresses(recipients), subject=subject, message=message)
 
 
 def get_recipients():

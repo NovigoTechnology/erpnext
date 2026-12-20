@@ -23,6 +23,18 @@ frappe.ui.form.on("Project", {
 			frm.events.add_project_budget(frm, event.originalEvent.detail)
 		);
 		$(frm.wrapper).on("costing-set-estimate", () => frm.events.set_estimate(frm));
+		// and the Overview tab for these: task-name filters can outgrow a URL
+		$(frm.wrapper).on("overview-open-list", (event) => {
+			const { doctype, filters } = event.originalEvent.detail;
+			frappe.route_options = filters;
+			frappe.set_route("List", doctype);
+		});
+		$(frm.wrapper).on("overview-open-tab", (event) =>
+			frm.layout.tabs
+				.find((tab) => tab.df.fieldname === event.originalEvent.detail.fieldname)
+				?.set_active()
+		);
+		$(frm.wrapper).on("overview-new-task", () => frm.events.create_task(frm));
 	},
 	onload: function (frm) {
 		const so = frm.get_docfield("sales_order");
@@ -97,25 +109,15 @@ frappe.ui.form.on("Project", {
 		}
 		frm.trigger("set_custom_buttons");
 
-		// the Tasks tab holds only this field, so hiding it hides the tab, as for the Gantt and Kanban views
-		frm.toggle_display("tasks_html", frappe.model.can_read("Task"));
+		// the Tasks and Overview tabs hold only these fields, so hiding them hides the tabs
+		frm.toggle_display(["tasks_html", "overview_dashboard"], frappe.model.can_read("Task"));
+		// the Overview reads tasks, timesheets and invoices, which change without the Project
+		frm.wrapper.dispatchEvent(
+			new CustomEvent("project-overview-refresh", { bubbles: true, detail: { project: frm.doc.name } })
+		);
 		// Budget records are an Accounts Manager's; without them the Budgets tab hides
 		frm.toggle_display("budgets_html", frappe.model.can_read("Budget"));
 		frm.trigger("render_budgets");
-
-		// the costing dashboard shows these totals; they stay in the meta for reports and list views
-		frm.toggle_display(
-			[
-				"total_costing_amount",
-				"total_purchase_cost",
-				"total_sales_amount",
-				"total_billable_amount",
-				"total_billed_amount",
-				"total_consumed_material_cost",
-				"margin",
-			],
-			false
-		);
 
 		// the Tasks list is (re)built only once its tab is shown for this document
 		frm.tasks_list = null;
@@ -162,13 +164,17 @@ frappe.ui.form.on("Project", {
 			const list = new frappe.ui.EmbeddedList({
 				wrapper: $wrapper,
 				get_page: ({ start, page_length, txt }) =>
-					frappe.xcall("erpnext.projects.doctype.project.project.get_project_tasks", {
-						project,
-						...frm.tasks_sort,
-						start,
-						page_length,
-						txt,
-					}),
+					frappe.xcall(
+						"erpnext.projects.doctype.project.project.get_project_tasks",
+						{
+							project,
+							...frm.tasks_sort,
+							start,
+							page_length,
+							txt,
+						},
+						"QUERY"
+					),
 				empty_message: __("No Tasks in this Project yet."),
 				add_button: frappe.model.can_create("Task") && {
 					label: __("Add Task"),
@@ -350,7 +356,6 @@ frappe.ui.form.on("Project", {
 				frm.refresh_fields(fields);
 				frm.refresh_header();
 			}
-			frm.project_overview?.refresh();
 		});
 	},
 
@@ -560,7 +565,7 @@ frappe.ui.form.on("Project", {
 				.filter(([field, value]) => !frappe.utils.deep_equal(value, shown[field] ?? null))
 		);
 		const saved = Object.keys(changes).length
-			? frappe.xcall("frappe.client.save", { doc: { ...task, ...changes } })
+			? frappe.db.set_value("Task", task.name, { ...task, ...changes })
 			: Promise.resolve();
 		return saved
 			.then(async () => {
